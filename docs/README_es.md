@@ -1,8 +1,8 @@
 # repetier-mcp
 
-**Servidor MCP para Repetier-Host / Repetier-Server -- monitorea, controla y diagnostica tu impresora 3D con IA.**
+**Servidor MCP para Repetier-Host / Repetier-Server -- monitorea y coordina impresoras 3D compatibles con IA.**
 
-Conecta Claude (o cualquier IA compatible con MCP) directamente a tu impresora 3D.
+Conecta un asistente compatible con MCP a tu servidor Repetier y sus impresoras compatibles.
 Obtiene lecturas de temperatura en tiempo real, progreso de impresion, diagnostico
 inteligente de errores y guias de reparacion especificas para tu modelo -- incluyendo
 una base de datos integrada para la **Artillery Sidewinder X1**.
@@ -11,6 +11,14 @@ una base de datos integrada para la **Artillery Sidewinder X1**.
 
 ---
 
+## Vista previa: centro de control multiimpresora
+
+[Guía paso a paso para makers](MULTI_PRINTER_ES.md) · [Skill de Codex](../skills/repetier-gcode/SKILL.md)
+
+Descubre las impresoras registradas, elige cada una por su slug exacto y conserva un perfil de laminado independiente para cada modelo/material. Consulta el estado de la flota con `list_printers` y `fleet_status`. Genera G-code offline y asigna trabajos compatibles sin iniciar nada automáticamente. Cada operación física requiere autorización específica y verificación actual del operador y la máquina.
+
+La X1 queda como referencia histórica y diagnóstico opcional, no como configuración universal. [Repetier Server 2.0 es gratuito y su desarrollo activo terminó](https://www.repetier-server.com/the-end-of-repetier-server-development/). Instala los [binarios oficiales](https://github.com/repetier/Repetier-Server/releases) y usa una red privada. El proyecto no es un controlador autónomo de seguridad industrial.
+
 ## Que puedes hacer
 
 | Dile a Claude...                                    | Que sucede                                              |
@@ -18,7 +26,7 @@ una base de datos integrada para la **Artillery Sidewinder X1**.
 | "Cual es la temperatura de la impresora?"           | Devuelve temps del hotend y cama en tiempo real         |
 | "Mi impresora tiene problemas de layer shifting"    | Diagnostica causas y da guia de reparacion paso a paso  |
 | "Envia M503 para leer la configuracion actual"      | Envia G-code y devuelve los valores del EEPROM          |
-| "Sube e imprime benchy.gcode"                       | Sube archivo al servidor e inicia la impresion          |
+| "Prepara benchy.gcode para impresora A"             | Cola revisada; inicio separado con autorización          |
 | "Pausa la impresion"                                | Pausa el trabajo actual via Repetier-Server             |
 | "Pon la cama a 60 grados"                           | Configura la cama caliente a 60C                        |
 | "En que puerto esta mi impresora?"                  | Escanea puertos serie y auto-detecta la impresora       |
@@ -28,6 +36,8 @@ una base de datos integrada para la **Artillery Sidewinder X1**.
 ## Instalacion rapida
 
 ### Instalar desde GitHub
+
+Esta rama en revisión es la versión piloto **0.3.0a1**. Los comandos siguientes instalan la rama principal; para probar el piloto sigue el checkout indicado en la [guía de makers](MULTI_PRINTER_ES.md).
 
 ```bash
 pip install git+https://github.com/Nstalej/repetier-mcp.git
@@ -82,8 +92,8 @@ Modo clasico para usuarios de Repetier-Host. Requiere el extra `serial`.
 | `REPETIER_MODE`          | `serial`                   | Cambiar a `server`                     |
 | `REPETIER_SERVER_URL`    | `http://localhost:3344`    | URL completa de Repetier-Server        |
 | `REPETIER_SERVER_APIKEY` | *(vacio)*                  | API key de Repetier-Server             |
-| `REPETIER_PRINTER_SLUG`  | *(vacio)*                  | Slug/nombre de la impresora en server  |
-| `PRINTER_MODEL`          | `sidewinder_x1`            | Modelo para diagnosticos               |
+| `REPETIER_PRINTER_SLUG`  | *(vacio)*                  | Slug opcional de una sola impresora anterior; omitir en flota |
+| `PRINTER_MODEL`          | `generic` (servidor)       | Modelo confirmado de una sola impresora, opcional |
 
 ### Modo USB directo / serie
 
@@ -99,7 +109,9 @@ Modo clasico para usuarios de Repetier-Host. Requiere el extra `serial`.
 
 ---
 
-## Configurar Claude Desktop
+## Configurar Claude Desktop (ejemplos anteriores de una impresora)
+
+Para varias impresoras usa la guía de makers. No copies los valores de X1 a otros equipos.
 
 ### Windows
 
@@ -199,12 +211,17 @@ Edita `~/.config/Claude/claude_desktop_config.json`:
 
 | Herramienta              | Modo   | Descripcion                                                |
 |--------------------------|--------|------------------------------------------------------------|
-| `printer_status`         | Ambos  | Temperaturas, progreso de impresion y posicion             |
+| `list_printers`           | Server | Descubrir slugs exactos y estado de cada máquina          |
+| `fleet_status`            | Server | Consultar estado independiente de varias impresoras      |
+| `printer_capabilities`    | Server | Leer capacidades reportadas para verificación             |
+| `printer_status`         | Ambos  | Temperaturas, trabajo y posición de la impresora elegida  |
 | `send_gcode`             | Ambos  | Envia cualquier comando G-code / M-code                   |
 | `temperature_check`      | Ambos  | Analisis de estabilidad termica con multiples muestras     |
 | `set_temperature`        | Ambos  | Configura temperatura del hotend o cama                    |
-| `list_jobs`              | Server | Lista la cola de impresion                                 |
-| `upload_and_print`       | Server | Sube archivo .gcode e inicia impresion                     |
+| `list_jobs`              | Server | Lista la cola de la impresora seleccionada                 |
+| `queue_gcode`             | Server | Agrega archivo revisado a la cola, sin arranque            |
+| `start_job`               | Server | Inicio confirmado de un trabajo exacto verificado         |
+| `upload_and_print`       | Server | Sube archivo por defecto, arranque explícito separado      |
 | `pause_print`            | Server | Pausa el trabajo de impresion actual                       |
 | `resume_print`           | Server | Reanuda un trabajo pausado                                 |
 | `cancel_print`           | Server | Cancela/detiene la impresion actual                        |
@@ -241,15 +258,13 @@ Mas **4 errores genericos** (mintemp, maxtemp, filament_runout, sd_card_error).
 
 El modo servidor usa la API REST de Repetier-Server:
 
+```text
+GET /printer/api/?a=listPrinter&data={...}            # inventario global
+GET /printer/api/{slug}?a=stateList&data={...}         # estado de impresora exacta
+GET /printer/api/{slug}?a=listJobs&data={...}          # cola de impresora exacta
 ```
-GET  /printer/api/{slug}?a=stateList&apikey={key}           # Estado completo
-GET  /printer/api/{slug}?a=send&data={"cmd":"G28"}&apikey={key}  # Enviar G-code
-GET  /printer/api/{slug}?a=listJobs&apikey={key}             # Listar trabajos
-GET  /printer/api/{slug}?a=pause&apikey={key}                # Pausar impresion
-GET  /printer/api/{slug}?a=continueJob&apikey={key}          # Reanudar impresion
-GET  /printer/api/{slug}?a=stopJob&apikey={key}              # Cancelar impresion
-POST /printer/job/{slug}?a=upload&name=file.gcode&apikey={key}   # Subir gcode
-```
+
+Usa la conexión local autenticada, con la clave en el encabezado, no en URLs públicas. Consulta la [API oficial](https://www.repetier-server.com/manuals/programming/API/index.html). Para acciones de escritura usa las herramientas del MCP con autorización explícita; no ejecutes ejemplos de API cruda como automatización de impresión.
 
 ---
 

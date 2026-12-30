@@ -79,9 +79,9 @@ def inspect(path):
             "limitations": "metadata and commanded targets only; not a motion/collision, thermal, or print-quality certification"}
 
 
-def read_ini(path):
+def parse_ini_text(text):
     settings = {}
-    for n, line in enumerate(Path(path).read_text(encoding="utf-8-sig").splitlines(), 1):
+    for n, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", ";")):
             continue
@@ -92,6 +92,10 @@ def read_ini(path):
             raise ValueError(f"Invalid or duplicate INI setting, line {n}")
         settings[k] = v
     return settings
+
+
+def read_ini(path):
+    return parse_ini_text(Path(path).read_text(encoding="utf-8-sig"))
 
 
 def validate_base(base, preset):
