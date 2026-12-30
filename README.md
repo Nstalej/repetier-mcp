@@ -13,7 +13,7 @@ for the **Artillery Sidewinder X1**.
 
 ## Multi-printer maker preview
 
-[English quick guide](docs/MULTI_PRINTER.md) · [Guía paso a paso en español](docs/MULTI_PRINTER_ES.md) · [Reusable Codex skill](skills/repetier-gcode/SKILL.md)
+[English quick guide](docs/MULTI_PRINTER.md) · [Guía paso a paso en español](docs/MULTI_PRINTER_ES.md) · [Reusable Codex skill](skills/repetier-gcode/SKILL.md) · [Beta testing / pruebas beta](docs/BETA_TEST_ES.md)
 
 Discover all configured printers, select an exact printer slug for each request, monitor a fleet and keep independent material and machine profiles. The skill prepares G-code offline using an approved local slicer profile; Repetier handles the real printer connection. Start read-only with `list_printers` and `fleet_status`. For controls, specify the exact target and get fresh operator authorization; uploading to the queue does not imply starting a print.
 

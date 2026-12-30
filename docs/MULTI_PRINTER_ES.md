@@ -90,3 +90,7 @@ El proyecto organiza solicitudes y ayuda al operador, pero no es un sistema de s
 ## Validación
 
 Las pruebas con impresoras simuladas son reproducibles y no necesitan acceso a hardware. La evidencia de un servidor real con una X1 no demuestra toda combinación de firmware y modelo ni autoriza control automático. Usa primero una consulta de solo lectura y un laminado sintético, y prueba otros modelos conforme a las capacidades publicadas de su fabricante. No incluyas en los informes públicos las URLs/archivos privados, nombres de clientes, modelos bajo licencia, credenciales ni logs originales.
+
+## Participa en la beta
+
+Si quieres ayudarnos a verificar otros modelos, sigue el [protocolo de pruebas y reporte seguro](BETA_TEST_ES.md). Puedes probar solo la lectura, sin imprimir ni enviar trabajos.
