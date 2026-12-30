@@ -17,6 +17,8 @@ for the **Artillery Sidewinder X1**.
 
 Discover all configured printers, select an exact printer slug for each request, monitor a fleet and keep independent material and machine profiles. The skill prepares G-code offline using an approved local slicer profile; Repetier handles the real printer connection. Start read-only with `list_printers` and `fleet_status`. For controls, specify the exact target and get fresh operator authorization; uploading to the queue does not imply starting a print.
 
+**Beta goal:** validate a complete supervised agent-to-physical-print workflow. Follow the [beta protocol](docs/BETA_TEST_ES.md), using the [20 mm synthetic cube](examples/beta/cube-20mm.stl), and report queue, confirmed start, monitoring, completion and part quality. Read-only evidence is valuable but is not print validation.
+
 The X1 knowledge base is an optional model-specific resource, not a universal printer configuration. Repetier Server [2.0 is free and its active development has ended](https://www.repetier-server.com/the-end-of-repetier-server-development/). Use the [official binaries](https://github.com/repetier/Repetier-Server/releases), supported hardware and a private local network. This project is not an autonomous safety or scheduling system.
 
 ## What you can do

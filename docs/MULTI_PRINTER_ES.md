@@ -67,6 +67,17 @@ No configures un slug por defecto para una granja. La opción legacy `REPETIER_P
 
 Para una primera prueba, mantén la lista reducida a herramientas de lectura. En una configuración adicional, habilita solo los controles que entiendas y necesites, con aprobación explícita. El control de una máquina real nunca debe activarse por una simple detección de impresora.
 
+### Habilitar envío e impresión para la beta
+
+Una vez superadas las consultas y terminado el laminado revisado, conserva el mismo servidor MCP y **amplía únicamente** su lista `enabled_tools` para el piloto supervisado:
+
+```toml
+enabled_tools = ["list_printers", "printer_status", "list_jobs", "fleet_status", "printer_capabilities", "queue_gcode", "start_job"]
+default_tools_approval_mode = "prompt"
+```
+
+Estas dos líneas sustituyen las líneas correspondientes de la entrada `[mcp_servers.repetier_fleet]` anterior, no se pegan como una segunda configuración. Recarga el cliente y verifica las herramientas expuestas. El operador debe tener acceso al panel de Repetier y sus controles físicos. No habilites control crudo de G-code, arranques en lote ni permisos automáticos para esta prueba. Encolar no es arrancar: primero autoriza la carga, relee la cola y confirma por separado el inicio del ID/nombre exactos con la máquina físicamente preparada y la persona presente. La [prueba C1–C4](BETA_TEST_ES.md#2-casos-de-prueba) exige comprobar una impresión real; vuelve a modo lectura si finalizas el piloto o no puedes verificar las condiciones.
+
 ## 4. Prueba desde Codex sin imprimir
 
 - `$repetier-gcode Muestra todas mis impresoras, separa conectadas y desconectadas, y dime qué trabajos tienen. No cambies nada.`
@@ -93,4 +104,4 @@ Las pruebas con impresoras simuladas son reproducibles y no necesitan acceso a h
 
 ## Participa en la beta
 
-Si quieres ayudarnos a verificar otros modelos, sigue el [protocolo de pruebas y reporte seguro](BETA_TEST_ES.md). Puedes probar solo la lectura, sin imprimir ni enviar trabajos.
+Si quieres ayudarnos a verificar otros modelos, sigue el [protocolo de pruebas y reporte seguro](BETA_TEST_ES.md). La impresión física enviada e iniciada mediante el agente es indispensable para declarar una configuración válida para impresión; si solo puedes probar lectura o laminado, aporta evidencia parcial sin asumir control compatible.

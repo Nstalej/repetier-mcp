@@ -13,9 +13,11 @@ una base de datos integrada para la **Artillery Sidewinder X1**.
 
 ## Vista previa: centro de control multiimpresora
 
-[Guía paso a paso para makers](MULTI_PRINTER_ES.md) · [Skill de Codex](../skills/repetier-gcode/SKILL.md)
+[Guía paso a paso para makers](MULTI_PRINTER_ES.md) · [Skill de Codex](../skills/repetier-gcode/SKILL.md) · [Pruebas beta de impresión real](BETA_TEST_ES.md)
 
 Descubre las impresoras registradas, elige cada una por su slug exacto y conserva un perfil de laminado independiente para cada modelo/material. Consulta el estado de la flota con `list_printers` y `fleet_status`. Genera G-code offline y asigna trabajos compatibles sin iniciar nada automáticamente. Cada operación física requiere autorización específica y verificación actual del operador y la máquina.
+
+**Objetivo beta:** el agente prepara, envía, inicia con confirmación y monitoriza una impresión, y el operador verifica el resultado físico. Usa el [cubo sintético de 20 mm](../examples/beta/cube-20mm.stl) y el [formulario de evidencia](BETA_REPORT_TEMPLATE_ES.md). Las pruebas parciales de lectura no certifican impresión.
 
 La X1 queda como referencia histórica y diagnóstico opcional, no como configuración universal. [Repetier Server 2.0 es gratuito y su desarrollo activo terminó](https://www.repetier-server.com/the-end-of-repetier-server-development/). Instala los [binarios oficiales](https://github.com/repetier/Repetier-Server/releases) y usa una red privada. El proyecto no es un controlador autónomo de seguridad industrial.
 

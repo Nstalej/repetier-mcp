@@ -11,3 +11,7 @@ Try: `$repetier-gcode List my printers and jobs, then propose a compatible assig
 For an existing installation, review the changes and preserve private profile/registry files. The installer does not overwrite an existing skill or modify Codex MCP configuration. No fleet-wide hardware trials are needed to run the offline tests.
 
 See the [Codex MCP setup guide](https://learn.chatgpt.com/docs/extend/mcp?surface=cli), [skills documentation](https://learn.chatgpt.com/docs/build-skills) and [Repetier API](https://www.repetier-server.com/manuals/programming/API/index.html).
+
+## Beta physical print validation
+
+Follow the [beta protocol and evidence form](BETA_TEST_ES.md). After read-only and local G-code validation, enable only `queue_gcode` and `start_job` in addition to the read tools, retaining tool approval prompts. Queue after explicit authorization, verify job ID/name and no unintended start, then obtain a fresh explicit operator confirmation and start the exact job while the operator is present. Monitor and record completion plus physical quality, elapsed time and optionally a cropped photo/measurements. The common [20 mm synthetic STL](../examples/beta/cube-20mm.stl) must be sliced for the actual machine, not shared as universal G-code. Physical print evidence is required to mark a configuration print-validated; a read-only, simulated, or manual start is not a successful agent-initiated print. Report partial results when blocked.
