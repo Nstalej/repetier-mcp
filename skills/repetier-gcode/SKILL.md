@@ -5,6 +5,8 @@ description: Analyze, parameterize and slice FDM models into G-code with a local
 
 # Repetier G-code workflow
 
+If `references/local-machine.md` exists in the installed skill, read it for local profile locations and MCP name; verify them against the selected machine. This optional file is private environment configuration and must never be added to GitHub.
+
 The slicer produces toolpaths; Repetier Server and the existing [repetier-mcp](https://github.com/Nstalej/repetier-mcp) transport printer telemetry and jobs. This skill orchestrates both; it is not a new firmware, slicer, or replacement for the MCP.
 
 ## Choose the requested mode
