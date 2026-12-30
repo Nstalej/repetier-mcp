@@ -316,7 +316,9 @@ class TestStateListParsing:
         assert result["job"]["filename"] == "benchy.gcode"
         assert result["job"]["progress_%"] == 45.2
         assert result["job"]["job_id"] == 42
-        assert "remaining_min" in result["job"]
+        assert result["job"]["printTime"] == 1234
+        assert result["job"]["printedTimeComp"] == 5678
+        assert "remaining_min" not in result["job"]
 
     def test_parse_paused_state(self):
         data = {"state": 2, "temp": {"extruder": [], "bed": {}}}

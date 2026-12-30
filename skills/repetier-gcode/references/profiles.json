@@ -1,0 +1,38 @@
+{
+  "x1-petg": {
+    "expected_start_flow": 96,
+    "settings": {
+      "bed_shape": "0x0,300x0,300x300,0x300", "max_print_height": "400",
+      "gcode_flavor": "marlin2", "binary_gcode": "0", "printer_technology": "FFF",
+      "nozzle_diameter": "0.4", "filament_type": "PETG", "filament_diameter": "1.75", "filament_density": "1.27",
+      "filament_max_volumetric_speed": "5", "machine_limits_usage": "time_estimate_only",
+      "machine_max_acceleration_extruding": "800", "machine_max_acceleration_travel": "1000", "machine_max_feedrate_z": "5",
+      "layer_height": "0.16", "first_layer_height": "0.16", "extrusion_width": "0.45", "first_layer_extrusion_width": "0.46", "external_perimeter_extrusion_width": "0.42",
+      "perimeters": "3", "top_solid_layers": "5", "bottom_solid_layers": "5", "fill_density": "8%", "fill_pattern": "gyroid",
+      "first_layer_temperature": "230", "temperature": "230", "first_layer_bed_temperature": "80", "bed_temperature": "80",
+      "cooling": "1", "fan_always_on": "1", "disable_fan_first_layers": "2", "full_fan_speed_layer": "5", "min_fan_speed": "35", "max_fan_speed": "60", "bridge_fan_speed": "100", "bridge_flow_ratio": "0.95",
+      "first_layer_speed": "15", "perimeter_speed": "30", "external_perimeter_speed": "20", "small_perimeter_speed": "20", "infill_speed": "35",
+      "solid_infill_speed": "30", "top_solid_infill_speed": "25", "bridge_speed": "22", "travel_speed": "95", "travel_speed_z": "4",
+      "retract_length": "2", "retract_speed": "30", "retract_lift": "0.3", "retract_before_travel": "2",
+      "use_relative_e_distances": "1", "extrusion_multiplier": "1", "z_offset": "0.1",
+      "min_layer_height": "0.1", "max_layer_height": "0.2", "support_material": "0"
+    }
+  },
+  "x1-pla": {
+    "expected_start_flow": 100,
+    "settings": {
+      "bed_shape": "0x0,300x0,300x300,0x300", "max_print_height": "400",
+      "gcode_flavor": "marlin2", "binary_gcode": "0", "printer_technology": "FFF",
+      "nozzle_diameter": "0.4", "filament_type": "PLA", "filament_diameter": "1.75", "filament_density": "1.24", "filament_max_volumetric_speed": "7",
+      "machine_limits_usage": "time_estimate_only", "machine_max_acceleration_extruding": "800", "machine_max_acceleration_travel": "1000", "machine_max_feedrate_z": "5",
+      "layer_height": "0.2", "first_layer_height": "0.2", "extrusion_width": "0.45", "first_layer_extrusion_width": "0.46", "external_perimeter_extrusion_width": "0.42",
+      "perimeters": "4", "top_solid_layers": "5", "bottom_solid_layers": "5", "fill_density": "25%", "fill_pattern": "gyroid",
+      "first_layer_temperature": "205", "temperature": "200", "first_layer_bed_temperature": "60", "bed_temperature": "55",
+      "cooling": "1", "fan_always_on": "1", "disable_fan_first_layers": "2", "full_fan_speed_layer": "5", "min_fan_speed": "100", "max_fan_speed": "100", "bridge_fan_speed": "100", "bridge_flow_ratio": "0.95",
+      "first_layer_speed": "18", "perimeter_speed": "35", "external_perimeter_speed": "25", "small_perimeter_speed": "20", "infill_speed": "50",
+      "solid_infill_speed": "38", "top_solid_infill_speed": "25", "bridge_speed": "22", "travel_speed": "120", "travel_speed_z": "4",
+      "retract_length": "0.8", "retract_speed": "30", "retract_lift": "0.2", "retract_before_travel": "2",
+      "use_relative_e_distances": "1", "extrusion_multiplier": "1", "support_material": "0"
+    }
+  }
+}

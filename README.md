@@ -1,8 +1,8 @@
 # repetier-mcp
 
-**MCP server for Repetier-Host / Repetier-Server -- monitor, control and diagnose your 3D printer with AI.**
+**MCP server for Repetier-Host / Repetier-Server -- monitor and coordinate compatible 3D printers with AI.**
 
-Connect Claude (or any MCP-compatible AI) directly to your 3D printer.
+Connect an MCP-compatible AI to your Repetier Server and its compatible printers.
 Get live temperature readings, job progress, intelligent error diagnosis,
 and printer-specific repair guidance -- including a built-in knowledge base
 for the **Artillery Sidewinder X1**.
@@ -10,6 +10,16 @@ for the **Artillery Sidewinder X1**.
 > English README | [Espanol](docs/README_es.md)
 
 ---
+
+## Multi-printer maker preview
+
+[English quick guide](docs/MULTI_PRINTER.md) · [Guía paso a paso en español](docs/MULTI_PRINTER_ES.md) · [Reusable Codex skill](skills/repetier-gcode/SKILL.md) · [Beta testing / pruebas beta](docs/BETA_TEST_ES.md)
+
+Discover all configured printers, select an exact printer slug for each request, monitor a fleet and keep independent material and machine profiles. The skill prepares G-code offline using an approved local slicer profile; Repetier handles the real printer connection. Start read-only with `list_printers` and `fleet_status`. For controls, specify the exact target and get fresh operator authorization; uploading to the queue does not imply starting a print.
+
+**Beta goal:** validate a complete supervised agent-to-physical-print workflow. Follow the [beta protocol](docs/BETA_TEST_ES.md), using the [20 mm synthetic cube](examples/beta/cube-20mm.stl), and report queue, confirmed start, monitoring, completion and part quality. Read-only evidence is valuable but is not print validation.
+
+The X1 knowledge base is an optional model-specific resource, not a universal printer configuration. Repetier Server [2.0 is free and its active development has ended](https://www.repetier-server.com/the-end-of-repetier-server-development/). Use the [official binaries](https://github.com/repetier/Repetier-Server/releases), supported hardware and a private local network. This project is not an autonomous safety or scheduling system.
 
 ## What you can do
 
@@ -19,7 +29,7 @@ for the **Artillery Sidewinder X1**.
 | "My printer has layer shifting problems"         | Diagnoses causes, gives step-by-step repair guide |
 | "Send M503 to read current settings"             | Sends G-code, returns EEPROM values               |
 | "Check if temps are stable"                      | Takes 5 readings over 10s, detects instability    |
-| "Upload and print benchy.gcode"                  | Uploads file to server and starts printing        |
+| "Prepare benchy.gcode for printer A"             | Queue only after review; starting is separate        |
 | "Pause the print"                                | Pauses current job via Repetier-Server            |
 | "Set bed temperature to 60"                      | Sets heated bed to 60C                            |
 | "What port is my printer on?"                    | Scans serial ports and auto-detects printer       |
@@ -29,6 +39,8 @@ for the **Artillery Sidewinder X1**.
 ## Quick start
 
 ### Install from GitHub
+
+This draft branch is the **0.3.0a1** maker preview. The normal commands below install the current default branch; to test this preview, use the branch checkout in the [maker guide](docs/MULTI_PRINTER_ES.md).
 
 ```bash
 pip install git+https://github.com/Nstalej/repetier-mcp.git
@@ -83,8 +95,8 @@ Classic mode for Repetier-Host users. Requires the `serial` extra.
 | `REPETIER_MODE`          | `serial`                   | Set to `server`                      |
 | `REPETIER_SERVER_URL`    | `http://localhost:3344`    | Full URL of Repetier-Server          |
 | `REPETIER_SERVER_APIKEY`  | *(empty)*                  | API key from Repetier-Server         |
-| `REPETIER_PRINTER_SLUG`  | *(empty)*                  | Printer slug/name in server          |
-| `PRINTER_MODEL`          | `sidewinder_x1`            | Printer model for diagnostics        |
+| `REPETIER_PRINTER_SLUG`  | *(empty)*                  | Optional legacy single-printer slug; omit for fleet |
+| `PRINTER_MODEL`          | `generic` (server)         | Optional confirmed single-printer diagnostic model |
 
 ### Direct USB / serial mode
 
@@ -100,7 +112,9 @@ Classic mode for Repetier-Host users. Requires the `serial` extra.
 
 ---
 
-## Claude Desktop Setup
+## Claude Desktop Setup (legacy single-printer examples)
+
+Use the fleet guide above for multiple printers; do not copy X1-specific values to other hardware.
 
 ### Windows
 
@@ -242,12 +256,17 @@ Edit `~/Library/Application Support/Claude/claude_desktop_config.json`:
 
 | Tool                     | Mode   | Description                                             |
 |--------------------------|--------|---------------------------------------------------------|
-| `printer_status`         | Both   | Get temperatures, job progress and position             |
+| `list_printers`           | Server | Discover exact printer slugs and online/job state       |
+| `fleet_status`            | Server | Get independent status snapshots for multiple printers  |
+| `printer_capabilities`    | Server | Read reported machine capabilities for verification     |
+| `printer_status`         | Both   | Temperatures, job, position for the selected slug        |
 | `send_gcode`             | Both   | Send any G-code / M-code command                        |
 | `temperature_check`      | Both   | Multi-sample temperature stability analysis             |
 | `set_temperature`        | Both   | Set hotend or bed temperature                           |
-| `list_jobs`              | Server | List print queue                                        |
-| `upload_and_print`       | Server | Upload .gcode file and start printing                   |
+| `list_jobs`              | Server | List the selected printer queue                         |
+| `queue_gcode`             | Server | Queue a reviewed file, never autostart                   |
+| `start_job`               | Server | Explicitly confirmed start for a verified exact job     |
+| `upload_and_print`       | Server | Upload only by default; explicit start is separate      |
 | `pause_print`            | Server | Pause the current print job                             |
 | `resume_print`           | Server | Resume a paused print job                               |
 | `cancel_print`           | Server | Cancel/stop the current print                           |
@@ -262,17 +281,13 @@ Edit `~/Library/Application Support/Claude/claude_desktop_config.json`:
 
 The server mode uses the Repetier-Server REST API:
 
+```text
+GET /printer/api/?a=listPrinter&data={...}           # server-wide inventory
+GET /printer/api/{slug}?a=stateList&data={...}        # exact printer state
+GET /printer/api/{slug}?a=listJobs&data={...}         # exact printer queue
 ```
-GET  /printer/api/{slug}?a=stateList&apikey={key}           # Full printer state
-GET  /printer/api/{slug}?a=send&data={"cmd":"G28"}&apikey={key}  # Send G-code
-GET  /printer/api/{slug}?a=listJobs&apikey={key}             # List jobs
-GET  /printer/api/{slug}?a=pause&apikey={key}                # Pause print
-GET  /printer/api/{slug}?a=continueJob&apikey={key}          # Resume print
-GET  /printer/api/{slug}?a=stopJob&apikey={key}              # Cancel print
-GET  /printer/api/{slug}?a=setExtruderTemperature&data={...} # Set hotend temp
-GET  /printer/api/{slug}?a=setBedTemperature&data={...}      # Set bed temp
-POST /printer/job/{slug}?a=upload&name=file.gcode&apikey={key}   # Upload gcode
-```
+
+Use the local authenticated connection with the API key header, not exposed query strings. See the [official API](https://www.repetier-server.com/manuals/programming/API/index.html) for details. Prefer the MCP's validated queue/start tools for writes; never use raw API examples as automated print authority.
 
 ---
 
@@ -296,8 +311,7 @@ Built-in error database for the Artillery Sidewinder X1 -- **11 error types**:
 
 Plus **4 generic errors** (mintemp, maxtemp, filament_runout, sd_card_error).
 
-Each diagnosis includes **probable causes**, **numbered repair steps**, and
-**exact G-code commands** to run during troubleshooting.
+Diagnostic guidance is model-specific; only use X1 advice for a confirmed X1. Verify the current manufacturer guidance. Do not execute historical troubleshooting commands automatically.
 
 ---
 

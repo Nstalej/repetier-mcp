@@ -16,8 +16,12 @@ Capabilities:
 import os
 import json
 import time
-import urllib.parse
+import re
+import threading
+from contextlib import contextmanager
 from typing import Optional
+
+from .fleet import FleetClient, RepetierError, parse_state, now_utc
 
 from mcp.server.fastmcp import FastMCP
 
@@ -25,11 +29,12 @@ from mcp.server.fastmcp import FastMCP
 mcp = FastMCP(
     "repetier-mcp",
     instructions=(
-        "You are connected to a 3D printer running Repetier firmware. "
-        "Use the tools to monitor printer status, temperatures, and print jobs. "
-        "When errors or anomalies are detected, use diagnose_error to get "
-        "actionable repair advice. Always check printer status before sending "
-        "G-code commands."
+        "In server mode call list_printers(), select the exact printer_slug, and "
+        "use printer-specific monitoring and queue tools. Never assume printers share profiles. "
+        "Before motion, heating, resume or start, obtain fresh user authorization and confirm "
+        "the correct printer, physical readiness, approved profile, and current status. "
+        "Queueing is not starting. Discovery and status do not assert physical readiness. "
+        "Do not retry writes blindly. In serial mode there is only one USB device."
     ),
 )
 
@@ -60,7 +65,7 @@ if "REPETIER_SERVER_URL" in os.environ and "REPETIER_MODE" not in os.environ:
     CONNECTION_MODE = "server"
 
 # Printer model for targeted diagnostics
-PRINTER_MODEL     = os.environ.get("PRINTER_MODEL",   "sidewinder_x1")
+PRINTER_MODEL     = os.environ.get("PRINTER_MODEL", "sidewinder_x1" if CONNECTION_MODE == "serial" else "generic")
 
 
 # ── Serial connection helpers ──────────────────────────────────────────────────
@@ -115,137 +120,71 @@ def _send_gcode_serial(gcode: str, wait_lines: int = 5) -> list[str]:
 
 # ── Repetier-Server REST API helpers ─────────────────────────────────────────
 
-def _server_api_url(action: str, extra_params: Optional[dict] = None) -> str:
-    """Build a Repetier-Server REST API URL.
-
-    Format: {SERVER_URL}/printer/api/{PRINTER_SLUG}?a={action}&apikey={key}&...
-    """
-    slug = PRINTER_SLUG or "default"
-    params = {"a": action}
-    if SERVER_API_KEY:
-        params["apikey"] = SERVER_API_KEY
-    if extra_params:
-        params.update(extra_params)
-    query = urllib.parse.urlencode(params)
-    return f"{SERVER_URL}/printer/api/{slug}?{query}"
+def _client():
+    return FleetClient(SERVER_URL, SERVER_API_KEY, PRINTER_SLUG)
 
 
-def _server_get(action: str, data: Optional[dict] = None,
-                extra_params: Optional[dict] = None) -> dict:
-    """GET from Repetier-Server API, returns parsed JSON."""
-    import requests
-    slug = PRINTER_SLUG or "default"
-    params: dict = {"a": action}
-    if SERVER_API_KEY:
-        params["apikey"] = SERVER_API_KEY
-    if data is not None:
-        params["data"] = json.dumps(data)
-    if extra_params:
-        params.update(extra_params)
-    url = f"{SERVER_URL}/printer/api/{slug}"
-    try:
-        r = requests.get(url, params=params, timeout=10)
-        r.raise_for_status()
-        return r.json()
-    except requests.ConnectionError:
-        return {"error": f"Cannot connect to Repetier-Server at {SERVER_URL}. Is the server running?"}
-    except requests.Timeout:
-        return {"error": f"Timeout connecting to Repetier-Server at {SERVER_URL} (10s limit)."}
-    except requests.HTTPError as e:
-        if e.response is not None and e.response.status_code in (401, 403):
-            return {"error": "API key is invalid or missing. Check REPETIER_SERVER_APIKEY."}
-        return {"error": f"HTTP error: {e}"}
-    except requests.RequestException as e:
-        return {"error": str(e)}
+_WRITE_LOCKS = {}
+_WRITE_LOCKS_GUARD = threading.Lock()
 
 
-def _server_post_upload(filepath: str, filename: str,
-                        autostart: bool = True) -> dict:
-    """Upload a gcode file to Repetier-Server via POST."""
-    import requests
-    slug = PRINTER_SLUG or "default"
-    params = {
-        "a": "upload",
-        "name": filename,
-    }
-    if autostart:
-        params["autostart"] = "true"
-    if SERVER_API_KEY:
-        params["apikey"] = SERVER_API_KEY
-    url = f"{SERVER_URL}/printer/job/{slug}"
-    try:
-        with open(filepath, "rb") as f:
-            r = requests.post(
-                url,
-                params=params,
-                data=f.read(),
-                headers={"Content-Type": "application/octet-stream"},
-                timeout=120,
-            )
-        r.raise_for_status()
-        return r.json() if r.text.strip() else {"ok": True}
-    except FileNotFoundError:
-        return {"error": f"File not found: {filepath}"}
-    except requests.ConnectionError:
-        return {"error": f"Cannot connect to Repetier-Server at {SERVER_URL}."}
-    except requests.RequestException as e:
-        return {"error": str(e)}
+@contextmanager
+def _selected_write(printer_slug):
+    """Serialize local-process writes per printer, without changing selection."""
+    client = _client()
+    row = client.resolve(printer_slug, write=True)
+    with _WRITE_LOCKS_GUARD:
+        lock = _WRITE_LOCKS.setdefault((SERVER_URL, row["slug"]), threading.RLock())
+    with lock:
+        # Identity and reachability may have changed while waiting.
+        row = client.resolve(row["slug"], write=True)
+        yield client, row
 
 
-def _parse_state_list(data: dict) -> dict:
-    """Parse stateList response into a clean status dict."""
-    state_map = {0: "idle", 1: "printing", 2: "paused", 3: "waiting"}
-    state_code = data.get("state", -1)
+def _parse_state_list(data: dict, printer_slug=None, listed=None) -> dict:
+    """Compatibility entry point for earlier callers; do not treat missing as 0."""
+    return parse_state(data, printer_slug, listed)
 
-    result = {
-        "state": state_map.get(state_code, f"unknown ({state_code})"),
-        "temperatures": {},
-        "position": {},
-        "job": {},
-    }
 
-    # Temperatures
-    temp_data = data.get("temp", {})
-    extruders = temp_data.get("extruder", [])
-    if extruders and len(extruders) > 0:
-        ext = extruders[0]
-        result["temperatures"]["hotend"] = {
-            "actual_C": ext.get("tempRead", 0),
-            "target_C": ext.get("tempSet", 0),
-            "output_%": ext.get("output", 0),
-        }
-    bed = temp_data.get("bed", {})
-    if bed:
-        result["temperatures"]["bed"] = {
-            "actual_C": bed.get("tempRead", 0),
-            "target_C": bed.get("tempSet", 0),
-            "output_%": bed.get("output", 0),
-        }
+def _json(data):
+    return json.dumps(data, indent=2, ensure_ascii=False)
 
-    # Position
-    for axis in ("x", "y", "z"):
-        if axis in data:
-            result["position"][axis.upper()] = data[axis]
 
-    # Job info
-    active_job = data.get("activeJob", "")
-    if active_job:
-        result["job"] = {
-            "filename": active_job,
-            "job_id": data.get("jobid", None),
-            "progress_%": round(data.get("done", 0), 1),
-            "print_time_s": data.get("printTime", 0),
-            "estimated_total_s": data.get("printedTimeComp", 0),
-        }
-        # Calculate remaining time
-        total = data.get("printedTimeComp", 0)
-        elapsed = data.get("printTime", 0)
-        if total > 0 and elapsed > 0:
-            remaining = max(0, total - elapsed)
-            mins = int(remaining // 60)
-            result["job"]["remaining_min"] = mins
+def _failure(exc):
+    return _json({"error": str(exc)})
 
-    return result
+
+def _serial_target_error(printer_slug):
+    if printer_slug is not None:
+        return "printer_slug is a Repetier-Server selector, not a serial port. In serial mode omit it."
+    return None
+
+
+def _ack(action, slug, data):
+    # Response bodies can contain arbitrary server plugin fields. Retain only
+    # explicit protocol acknowledgment markers; never echo credentials/URLs.
+    markers = {key: data[key] for key in ("ok", "success", "id", "jobid")
+               if isinstance(data, dict) and type(data.get(key)) in (bool, int)}
+    return _json({"printer_slug": slug, "request": action, "server_ack": markers,
+                  "note": "Server responded to the request. Re-read printer status or queue; "
+                          "this is not confirmation of physical motion, heating or completion."})
+
+
+def _idle(row):
+    return (row.get("online") in (1, True) and row.get("job") == "none"
+            and row.get("jobstate") in (None, "", "none", "idle", "stored")
+            and row.get("paused") not in (1, True))
+
+
+def _check_no_duplicate(client, row, filepath):
+    from pathlib import Path
+    requested = Path(filepath)
+    wanted = {requested.name.casefold(), requested.stem.casefold()}
+    for job in client.jobs(row)["data"]:
+        name = job.get("name")
+        if isinstance(name, str) and name.casefold() in wanted:
+            raise RepetierError("A job with this name already exists on the selected printer. "
+                                "Review the queue rather than uploading a duplicate.")
 
 
 # ── Sidewinder X1 diagnostic knowledge base ───────────────────────────────────
@@ -582,6 +521,11 @@ GENERIC_ERRORS = {
 }
 
 
+def _is_x1_model(model: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]+", " ", model.lower()).strip()
+    return normalized in {"sidewinder x1", "artillery x1", "artillery sidewinder x1", "sidewinderx1"}
+
+
 def _diagnose(error_text: str, model: str) -> dict:
     """
     Match error text against knowledge base and return the best diagnosis.
@@ -594,7 +538,7 @@ def _diagnose(error_text: str, model: str) -> dict:
 
     # Build combined KB: model-specific first so they take priority over generic
     kb: dict = {}
-    if "sidewinder" in model.lower() or "artillery" in model.lower():
+    if _is_x1_model(model):
         kb.update(SIDEWINDER_X1_ERRORS)
     kb.update(GENERIC_ERRORS)
 
@@ -610,8 +554,8 @@ def _diagnose(error_text: str, model: str) -> dict:
             "causes": ["Error pattern not found in knowledge base"],
             "fixes": [
                 "1. Copy the full error message from Repetier-Host log window",
-                "2. Search: Artillery Sidewinder X1 + your error on Reddit r/3Dprinting",
-                "3. Artillery Facebook group: 'Artillery 3D Printer Users'",
+                "2. Search manufacturer guidance for the verified printer model and error code",
+                "3. Ask the manufacturer or the appropriate maker community",
                 "4. Run temperature_check() to rule out thermal instability",
                 "5. Share full error text with the community or open an issue on this repo",
             ],
@@ -634,22 +578,83 @@ def _diagnose(error_text: str, model: str) -> dict:
 # ── Tool: printer_status ───────────────────────────────────────────────────────
 
 @mcp.tool()
-def printer_status() -> str:
+def list_printers() -> str:
+    """Discover all printers visible through the configured Repetier Server.
+
+    Returns server-reported slugs, online/job fields and selection rules.
+    A printer not returned by discovery is not an authorized automatic target.
     """
-    Get the current status of the 3D printer.
+    if CONNECTION_MODE != "server":
+        return _json({"error": "Fleet discovery requires Repetier-Server; USB serial has one device."})
+    try:
+        client = _client()
+        rows = client.discover()
+        return _json({"printers": rows, "default_printer_slug": client.default_slug or None,
+                      "requires_explicit_slug": len(rows) != 1 or (
+                          bool(client.default_slug) and rows[0]["slug"] != client.default_slug),
+                      "requires_explicit_slug_for_writes": not (
+                          len(rows) == 1 and client.default_slug and rows[0]["slug"] == client.default_slug),
+                      "retrieved_at_utc": now_utc()})
+    except RepetierError as exc:
+        return _failure(exc)
 
-    Returns temperatures (hotend, bed), print job progress, current position,
-    and online/offline status.
 
-    Works with both direct USB/serial (Repetier-Host) and
-    Repetier-Server network connections.
+@mcp.tool()
+def fleet_status(limit: int = 20, offset: int = 0) -> str:
+    """Read bounded independent snapshots of all visible Repetier printers.
+
+    Offset and limit select a page (limit 1–50); partial errors remain attributed
+    to exact printer slugs. This tool never controls printers.
+    """
+    if CONNECTION_MODE != "server":
+        return _json({"error": "Fleet status requires Repetier-Server."})
+    if type(limit) is not int or not 1 <= limit <= 50 or type(offset) is not int or offset < 0:
+        return _json({"error": "Use limit 1–50 and offset >= 0."})
+    try:
+        client = _client()
+        rows = client.discover()
+        page = rows[offset:offset + limit]
+        statuses = client.statuses(page)
+        return _json({"printers": statuses, "total_printers": len(rows), "offset": offset,
+                      "limit": limit, "next_offset": offset + len(page) if offset + len(page) < len(rows) else None,
+                      "partial": any("error" in row for row in statuses), "retrieved_at_utc": now_utc()})
+    except RepetierError as exc:
+        return _failure(exc)
+
+
+@mcp.tool()
+def printer_capabilities(printer_slug: Optional[str] = None) -> str:
+    """Read selected server configuration fields (firmware, bounds, heater limits).
+
+    Use exact printer_slug in a fleet. These are configured limits, not a slicer
+    profile or proof of physical safety; no account, serial path or webcam
+    credentials are included.
+    """
+    if CONNECTION_MODE != "server":
+        return _json({"error": "Printer capabilities require Repetier-Server."})
+    try:
+        client = _client()
+        return _json(client.capabilities(client.resolve(printer_slug)))
+    except RepetierError as exc:
+        return _failure(exc)
+
+
+@mcp.tool()
+def printer_status(printer_slug: Optional[str] = None) -> str:
+    """Read printer temperatures, job, current position and server online status.
+
+    Select an exact printer_slug from list_printers() when multiple printers
+    exist. A single configured printer can still omit the slug. In direct USB
+    mode leave it omitted: this is a distinct single-device interface.
     """
     if CONNECTION_MODE == "server":
-        data = _server_get("stateList")
-        if "error" in data:
-            return f"ERROR connecting to Repetier-Server: {data['error']}"
-        parsed = _parse_state_list(data)
-        return json.dumps(parsed, indent=2)
+        try:
+            client = _client()
+            return _json(client.status(client.resolve(printer_slug)))
+        except RepetierError as exc:
+            return _failure(exc)
+    if printer_slug is not None:
+        return _serial_target_error(printer_slug)
 
     # Serial mode — query via M105 (temperatures) + M27 (SD progress)
     results = {}
@@ -700,222 +705,274 @@ def printer_status() -> str:
 # ── Tool: send_gcode ──────────────────────────────────────────────────────────
 
 @mcp.tool()
-def send_gcode(command: str, description: str = "") -> str:
-    """
-    Send a single G-code or M-code command to the printer.
+def send_gcode(command: str, description: str = "", printer_slug: Optional[str] = None,
+               confirmed: bool = False) -> str:
+    """Send one reviewed G-code command to an exact printer.
 
-    SAFETY: Only use well-known commands. Never send movement commands
-    (G0, G1, G28) without confirming the printer is in a safe state.
-
-    Common safe commands:
-      M105  — Read temperatures
-      M114  — Get current position
-      M503  — Read EEPROM settings
-      M500  — Save settings to EEPROM
-      M106 S128 — Set fan to 50%
-      M104 S0   — Turn off hotend
-      M140 S0   — Turn off heated bed
-
-    Args:
-        command:     G-code string, e.g. "M105" or "G28 X Y".
-        description: Optional note for logging purposes.
-
-    Returns:
-        Printer response lines.
+    Query M105/M114/M115/M503 do not require confirmation. In server mode,
+    other commands require fresh operator approval (confirmed=True). Never use
+    raw commands to bypass thermal/safety limits; use the dedicated emergency
+    stop tool for M112. In USB serial mode omit printer_slug.
     """
     cmd = command.strip().upper()
-
-    # Safety: block potentially destructive commands without confirmation
-    blocked = ["M112", "M0"]  # Emergency stop / unconditional stop
-    if any(cmd.startswith(b) for b in blocked):
-        return (
-            f"Command '{cmd}' requires explicit confirmation.\n"
-            "If you really mean to emergency-stop, call emergency_stop() instead."
-        )
-
+    # The tool accepts exactly one simple line, no line-number or secondary
+    # command prefixes, so its confirmation checks cannot be bypassed.
+    if not cmd or any(ch in command for ch in ("\n", "\r", "\x00")):
+        return "Only a single reviewed G-code command is supported."
+    code = cmd.split(";", 1)[0].strip()
+    match = re.fullmatch(r"([GM][0-9]+)(?:[ 	][^;]*)?", code)
+    if not match or re.search(r"\b[GM]\d+\b", code[len(match.group(1)):]):
+        return "Only a single standard G/M-code command is supported."
+    number = match.group(1)
+    if number in ("M112", "M0"):
+        return "This command requires explicit confirmation; use emergency_stop() for M112."
+    if number in {"M302", "M211", "M500", "M501", "M502", "M851", "M206", "M303", "M42", "M997"}:
+        return "This raw command changes protections or machine configuration. Use a reviewed local procedure."
     if CONNECTION_MODE == "server":
-        result = _server_get("send", data={"cmd": command})
-        if "error" in result:
-            return f"ERROR: {result['error']}"
-        return f"Sent: {command}\nServer response: {json.dumps(result)}"
-
+        try:
+            if number in {"M105", "M114", "M115", "M503"}:
+                # Read-only firmware query still requires an exact reachable
+                # route and, in a fleet, an explicit printer slug.
+                client = _client()
+                row = client.resolve(printer_slug, write=True)
+                result = client.get("send", printer_slug=row["slug"], data={"cmd": command})
+                return _ack("send", row["slug"], result)
+            if not confirmed:
+                return "Fresh operator confirmation (confirmed=True) is required for non-query G-code."
+            # Use the bounded temperature API rather than raw heating commands.
+            if number in {"M104", "M109", "M140", "M190"}:
+                return "Use set_temperature with the selected printer and verified configured limit."
+            with _selected_write(printer_slug) as (client, row):
+                return _ack("send", row["slug"],
+                            client.get("send", printer_slug=row["slug"], data={"cmd": command}))
+        except RepetierError as exc:
+            return _failure(exc)
+    if printer_slug is not None:
+        return _serial_target_error(printer_slug)
     lines = _send_gcode_serial(cmd, wait_lines=10)
     note = f"[{description}] " if description else ""
     return f"{note}Sent: {cmd}\nResponse:\n" + "\n".join(lines)
 
 
-# ── Tool: list_jobs ────────────────────────────────────────────────────────────
-
 @mcp.tool()
-def list_jobs() -> str:
-    """
-    List all print jobs in the Repetier-Server queue.
-
-    Returns job names, status (none/printing/paused/waitstart) and file sizes.
-    Note: Only available when CONNECTION_MODE=server.
-    """
+def list_jobs(printer_slug: Optional[str] = None) -> str:
+    """Read the print queue for one exact Repetier printer; in a fleet pass printer_slug."""
     if CONNECTION_MODE != "server":
-        return (
-            "Job listing requires Repetier-Server (CONNECTION_MODE=server).\n"
-            "In direct USB mode, use send_gcode('M27') to check SD card progress."
-        )
+        return "Job listing requires Repetier-Server (CONNECTION_MODE=server)."
+    try:
+        client = _client()
+        return _json(client.jobs(client.resolve(printer_slug)))
+    except RepetierError as exc:
+        return _failure(exc)
 
-    data = _server_get("listJobs")
-    if "error" in data:
-        return f"ERROR: {data['error']}"
-    return json.dumps(data, indent=2)
-
-
-# ── Tool: upload_and_print ────────────────────────────────────────────────────
 
 @mcp.tool()
-def upload_and_print(filepath: str, autostart: bool = True) -> str:
+def queue_gcode(filepath: str, printer_slug: str) -> str:
+    """Queue an already reviewed .gcode on exactly one printer; explicitly not autostart.
+
+    Confirm model/material compatibility before queueing. Check queue after an
+    ambiguous response instead of retrying. The server may have separate
+    scheduling rules; if automatic next-job startup is enabled, this tool stops.
     """
-    Upload a G-code file to Repetier-Server and optionally start printing.
+    return upload_and_print(filepath, autostart=False, printer_slug=printer_slug)
 
-    Only available in server mode (CONNECTION_MODE=server).
 
-    Args:
-        filepath:  Full path to the .gcode file on this computer.
-        autostart: If True, start printing immediately after upload.
+@mcp.tool()
+def upload_and_print(filepath: str, autostart: bool = False, printer_slug: Optional[str] = None,
+                     confirmed: bool = False) -> str:
+    """Upload an approved local .gcode file to the selected printer.
 
-    Returns:
-        Upload result with status.
+    Queue only by default. Legacy autostart=True additionally requires fresh
+    confirmed=True, exact online idle printer, operator present and material,
+    bed and trajectory physically checked. In fleets pass exact printer_slug.
+    Prefer queue_gcode() followed by start_job() with the read-back job identity.
     """
     if CONNECTION_MODE != "server":
         return "File upload requires Repetier-Server (CONNECTION_MODE=server)."
+    if autostart and not confirmed:
+        return "For autostart, obtain fresh operator-readiness approval and pass confirmed=True."
+    try:
+        with _selected_write(printer_slug) as (client, row):
+            if autostart and not _idle(row):
+                raise RepetierError("Selected printer is not expressly idle and online.")
+            status = client.status(row)
+            if status["autostart_next_print_as_reported"] not in (0, False):
+                raise RepetierError("Automatic next-job startup is enabled or unavailable. "
+                                    "Verify and disable it in Repetier before queue/start tools; "
+                                    "use the local UI if this version does not report it.")
+            _check_no_duplicate(client, row, filepath)
+            result = client.upload(row, filepath, autostart=autostart)
+            return _ack("upload_and_start" if autostart else "queue_only", row["slug"], result)
+    except RepetierError as exc:
+        return _failure(exc)
 
-    import os.path
-    filename = os.path.basename(filepath)
-    if not filename.lower().endswith(".gcode"):
-        return f"File must be a .gcode file. Got: {filename}"
-
-    result = _server_post_upload(filepath, filename, autostart=autostart)
-    if "error" in result:
-        return f"ERROR uploading file: {result['error']}"
-
-    action = "uploaded and started" if autostart else "uploaded (not started)"
-    return f"File '{filename}' {action} successfully.\n{json.dumps(result, indent=2)}"
-
-
-# ── Tool: pause_print ─────────────────────────────────────────────────────────
 
 @mcp.tool()
-def pause_print() -> str:
-    """
-    Pause the current print job.
+def start_job(printer_slug: str, job_id: int, expected_name: str, confirmed: bool = False) -> str:
+    """Start only the exact queued job ID AND name on an explicitly selected printer.
 
-    Only available in server mode (CONNECTION_MODE=server).
-    In serial mode, use send_gcode('M0') or send_gcode('M25') instead.
-
-    Returns:
-        Confirmation that the print was paused.
+    confirmed=True means the operator explicitly confirmed this job, compatible
+    material, clear bed/trajectory and being present. It is not sensor proof.
+    Re-read online/idle state and queue before sending. No automatic retry.
     """
     if CONNECTION_MODE != "server":
-        return (
-            "Pause requires Repetier-Server (CONNECTION_MODE=server).\n"
-            "In serial mode, try send_gcode('M25') for SD card pause."
-        )
+        return "Starting a queued job requires Repetier-Server."
+    if not confirmed:
+        return "Obtain fresh operator-readiness approval and pass confirmed=True."
+    if type(job_id) is not int or job_id <= 0 or not isinstance(expected_name, str) or not expected_name:
+        return "Provide the exact positive job_id and exact expected_name returned by list_jobs()."
+    try:
+        with _selected_write(printer_slug) as (client, row):
+            if not _idle(row):
+                raise RepetierError("Selected printer is not expressly idle and online.")
+            status = client.status(row)
+            if status["autostart_next_print_as_reported"] not in (0, False):
+                raise RepetierError("Automatic next-job startup is enabled or unavailable. "
+                                    "Verify and disable it in Repetier before starting; "
+                                    "use the local UI if this version does not report it.")
+            matches = [job for job in client.jobs(row)["data"]
+                       if type(job.get("id")) is int and job["id"] == job_id]
+            if len(matches) != 1 or matches[0].get("name") != expected_name:
+                raise RepetierError("Queued job identity differs or is missing. Refresh list_jobs().")
+            if matches[0].get("state") not in ("stored", "waitstart", "waiting"):
+                raise RepetierError("Queued job state does not explicitly permit starting.")
+            # Refresh online/idle after matching the queue. A local process
+            # lock does not prevent concurrent actions in the Repetier UI.
+            row = client.resolve(row["slug"], write=True)
+            if not _idle(row):
+                raise RepetierError("Printer state changed; no start request sent.")
+            return _ack("start_job", row["slug"],
+                        client.get("startJob", printer_slug=row["slug"], data={"id": job_id}))
+    except RepetierError as exc:
+        return _failure(exc)
 
-    result = _server_get("pause")
-    if "error" in result:
-        return f"ERROR: {result['error']}"
-    return "Print paused successfully."
 
+def _job_control(action, printer_slug, expected_job_id=None, expected_name=None):
+    try:
+        with _selected_write(printer_slug) as (client, row):
+            rows = client.discover()
+            row = client.resolve(row["slug"], write=True, inventory=rows)
+            legacy_single = len(rows) == 1 and client.default_slug == row["slug"]
+            if not legacy_single or expected_job_id is not None or expected_name is not None:
+                if (type(expected_job_id) is not int or expected_job_id <= 0 or
+                        not isinstance(expected_name, str) or not expected_name):
+                    raise RepetierError("Provide the exact active job ID and name from fresh printer_status().")
+                if row.get("jobid") != expected_job_id or row.get("job") != expected_name:
+                    raise RepetierError("Current job identity has changed. Refresh status; no control request sent.")
+            if not isinstance(row.get("job"), str) or row["job"] in ("", "none"):
+                raise RepetierError("No identified active job on this printer.")
+            state = row.get("jobstate")
+            paused = row.get("paused") in (True, 1) or state == "paused"
+            if action == "pause" and (paused or state not in (None, "", "printing", "running")):
+                raise RepetierError("Current job is not reported running.")
+            if action == "continueJob" and not paused:
+                raise RepetierError("Current job is not reported paused.")
+            return _ack(action, row["slug"], client.get(action, printer_slug=row["slug"]))
+    except RepetierError as exc:
+        return _failure(exc)
 
-# ── Tool: resume_print ────────────────────────────────────────────────────────
 
 @mcp.tool()
-def resume_print() -> str:
-    """
-    Resume a paused print job.
+def pause_print(printer_slug: Optional[str] = None, expected_job_id: Optional[int] = None,
+                expected_name: Optional[str] = None) -> str:
+    """Pause the active job of exactly one printer after explicit user approval.
 
-    Only available in server mode (CONNECTION_MODE=server).
-    In serial mode, use send_gcode('M24') instead.
-
-    Returns:
-        Confirmation that the print was resumed.
+    In a fleet specify slug and exact active job ID/name from printer_status().
+    Only an identified, verified configured single printer can omit job identity.
     """
     if CONNECTION_MODE != "server":
-        return (
-            "Resume requires Repetier-Server (CONNECTION_MODE=server).\n"
-            "In serial mode, try send_gcode('M24') for SD card resume."
-        )
+        return "Pause requires Repetier-Server (CONNECTION_MODE=server)."
+    return _job_control("pause", printer_slug, expected_job_id, expected_name)
 
-    result = _server_get("continueJob")
-    if "error" in result:
-        return f"ERROR: {result['error']}"
-    return "Print resumed successfully."
-
-
-# ── Tool: cancel_print ────────────────────────────────────────────────────────
 
 @mcp.tool()
-def cancel_print() -> str:
-    """
-    Cancel/stop the current print job.
+def resume_print(printer_slug: Optional[str] = None, confirmed: bool = False,
+                 expected_job_id: Optional[int] = None, expected_name: Optional[str] = None) -> str:
+    """Resume one specific paused job after fresh operator readiness confirmation.
 
-    Only available in server mode (CONNECTION_MODE=server).
-    WARNING: This stops the print and cannot be undone.
-
-    Returns:
-        Confirmation that the print was cancelled.
+    In a fleet specify slug and exact active job ID/name from printer_status().
     """
     if CONNECTION_MODE != "server":
-        return (
-            "Cancel requires Repetier-Server (CONNECTION_MODE=server).\n"
-            "In serial mode, use emergency_stop() for immediate halt."
-        )
+        return "Resume requires Repetier-Server (CONNECTION_MODE=server)."
+    if not confirmed:
+        return "Fresh operator confirmation (confirmed=True) is required before resuming motion."
+    return _job_control("continueJob", printer_slug, expected_job_id, expected_name)
 
-    result = _server_get("stopJob")
-    if "error" in result:
-        return f"ERROR: {result['error']}"
-    return "Print cancelled successfully. Printer returning to idle state."
-
-
-# ── Tool: set_temperature ─────────────────────────────────────────────────────
 
 @mcp.tool()
-def set_temperature(target: str, temperature: int) -> str:
+def cancel_print(printer_slug: Optional[str] = None, expected_job_id: Optional[int] = None,
+                 expected_name: Optional[str] = None) -> str:
+    """Stop one explicitly selected active job after user approval; irreversible.
+
+    In a fleet specify slug and exact active job ID/name from printer_status().
+    This is never a fleet-wide stop.
     """
-    Set the temperature of the hotend or heated bed.
+    if CONNECTION_MODE != "server":
+        return "Cancel requires Repetier-Server (CONNECTION_MODE=server)."
+    return _job_control("stopJob", printer_slug, expected_job_id, expected_name)
 
-    Args:
-        target:      "hotend" or "bed"
-        temperature: Target temperature in Celsius (0 to turn off)
 
-    Returns:
-        Confirmation of temperature change.
+@mcp.tool()
+def set_temperature(target: str, temperature: int, printer_slug: Optional[str] = None,
+                    confirmed: bool = False) -> str:
+    """Set first hotend or sole heated-bed target on one selected printer.
+
+    In server mode heating requires confirmed=True and a matching configuration
+    with a verified configured maximum. Zero requests cooldown. Multiple beds
+    or uncertain heater identity are not supported by this legacy method.
     """
     target_lower = target.lower().strip()
     if target_lower not in ("hotend", "bed"):
         return "Invalid target. Use 'hotend' or 'bed'."
-
-    if temperature < 0 or temperature > 300:
+    if type(temperature) is not int or temperature < 0 or temperature > 300:
         return f"Temperature {temperature}C is out of safe range (0-300C)."
-
     if CONNECTION_MODE == "server":
-        if target_lower == "hotend":
-            result = _server_get("setExtruderTemperature",
-                                 data={"temperature": temperature, "extruder": 0})
-        else:
-            result = _server_get("setBedTemperature",
-                                 data={"temperature": temperature})
-        if "error" in result:
-            return f"ERROR: {result['error']}"
-        return f"{target_lower.title()} temperature set to {temperature}C."
-
-    # Serial mode
-    if target_lower == "hotend":
-        cmd = f"M104 S{temperature}"
-    else:
-        cmd = f"M140 S{temperature}"
-
+        if temperature > 0 and not confirmed:
+            return "Fresh operator confirmation (confirmed=True) is required before heating."
+        try:
+            with _selected_write(printer_slug) as (client, row):
+                config = client.capabilities(row)
+                heaters = config["extruders"] if target_lower == "hotend" else config["heated_beds"]
+                if not heaters or (target_lower == "bed" and len(heaters) != 1):
+                    raise RepetierError("Heater identity is unavailable or ambiguous; use the local UI.")
+                heater = heaters[0]
+                if target_lower == "bed" and heater["installed"] not in (True, 1):
+                    raise RepetierError("The selected printer's heated bed is not verified installed.")
+                limit = heater.get("maxTemp")
+                if temperature > 0 and (limit is None or not 0 < temperature <= limit):
+                    raise RepetierError("Temperature exceeds or cannot be checked against the printer's configured limit.")
+                action = "setExtruderTemperature" if target_lower == "hotend" else "setBedTemperature"
+                params = {"temperature": temperature}
+                if target_lower == "hotend":
+                    params["extruder"] = 0
+                return _ack(action, row["slug"], client.get(action, printer_slug=row["slug"], data=params))
+        except RepetierError as exc:
+            return _failure(exc)
+    if printer_slug is not None:
+        return _serial_target_error(printer_slug)
+    cmd = f"M104 S{temperature}" if target_lower == "hotend" else f"M140 S{temperature}"
     lines = _send_gcode_serial(cmd, wait_lines=3)
-    return f"{target_lower.title()} temperature set to {temperature}C.\nResponse: {' '.join(lines)}"
+    return f"{target_lower.title()} temperature request {temperature}C.\nResponse: {' '.join(lines)}"
 
 
 # ── Tool: diagnose_error ───────────────────────────────────────────────────────
+
+def _diagnostic_model(printer_model):
+    if printer_model:
+        return printer_model
+    if CONNECTION_MODE != "server":
+        return PRINTER_MODEL
+    # A global model is only meaningful for a verified single configured
+    # server target and only when the operator explicitly provided it.
+    if PRINTER_SLUG and os.environ.get("PRINTER_MODEL"):
+        try:
+            rows = _client().discover()
+            if len(rows) == 1 and rows[0]["slug"] == PRINTER_SLUG:
+                return PRINTER_MODEL
+        except RepetierError:
+            pass
+    return "generic"
+
 
 @mcp.tool()
 def diagnose_error(error_text: str, printer_model: Optional[str] = None) -> str:
@@ -930,13 +987,13 @@ def diagnose_error(error_text: str, printer_model: Optional[str] = None) -> str:
                        Can be copied from Repetier-Host log window.
                        Examples: "THERMAL RUNAWAY", "layer shifting",
                        "extruder clicking", "communication error".
-        printer_model: Override printer model for diagnosis.
-                       Default: value of PRINTER_MODEL env var (sidewinder_x1).
+        printer_model: Explicit verified printer model, e.g. sidewinder_x1.
+                       Fleet mode defaults to generic guidance; no assumed X1.
 
     Returns:
         Structured diagnosis with probable causes and step-by-step fixes.
     """
-    model = printer_model or PRINTER_MODEL
+    model = _diagnostic_model(printer_model)
     diagnosis = _diagnose(error_text, model)
 
     lines = [
@@ -961,8 +1018,9 @@ def diagnose_error(error_text: str, printer_model: Optional[str] = None) -> str:
 
     lines += [
         "",
-        "Tip: Run printer_status() before and after each fix to",
-        "   confirm the issue is resolved.",
+        "Guidance only: verify the actual model/firmware before applying a fix.",
+        "Do not blindly run diagnostic commands. Confirm printer identity and physical safety.",
+        "Run printer_status(printer_slug=...) before and after separately approved changes.",
     ]
     return "\n".join(lines)
 
@@ -970,7 +1028,7 @@ def diagnose_error(error_text: str, printer_model: Optional[str] = None) -> str:
 # ── Tool: temperature_check ────────────────────────────────────────────────────
 
 @mcp.tool()
-def temperature_check(samples: int = 5, interval_seconds: float = 2.0) -> str:
+def temperature_check(samples: int = 5, interval_seconds: float = 2.0, printer_slug: Optional[str] = None) -> str:
     """
     Take multiple temperature readings to check for stability.
 
@@ -989,23 +1047,31 @@ def temperature_check(samples: int = 5, interval_seconds: float = 2.0) -> str:
 
     readings = []
 
+    selected = None
     if CONNECTION_MODE == "server":
+        try:
+            client = _client()
+            selected = client.resolve(printer_slug)
+        except RepetierError as exc:
+            return _failure(exc)
         for i in range(samples):
             timestamp = time.strftime("%H:%M:%S")
-            data = _server_get("stateList")
             hotend, bed = None, None
-            if "error" not in data:
-                temp_data = data.get("temp", {})
-                extruders = temp_data.get("extruder", [])
-                if extruders:
-                    hotend = extruders[0].get("tempRead")
-                bed_data = temp_data.get("bed", {})
-                if bed_data:
-                    bed = bed_data.get("tempRead")
+            try:
+                # Pin the *same* slug on every sample; never reselect a default.
+                selected = client.resolve(selected["slug"])
+                if selected.get("online") in (True, 1):
+                    data = client.status(selected)["temperatures"]
+                    hotend = data.get("hotend", {}).get("actual_C")
+                    bed = data.get("bed", {}).get("actual_C")
+            except RepetierError:
+                pass
             readings.append({"t": timestamp, "hotend": hotend, "bed": bed})
             if i < samples - 1:
                 time.sleep(interval_seconds)
     else:
+        if printer_slug is not None:
+            return _serial_target_error(printer_slug)
         for i in range(samples):
             lines = _send_gcode_serial("M105", wait_lines=3)
             timestamp = time.strftime("%H:%M:%S")
@@ -1030,6 +1096,8 @@ def temperature_check(samples: int = 5, interval_seconds: float = 2.0) -> str:
     bed_vals    = [r["bed"]    for r in readings if r["bed"]    is not None]
 
     lines = [f"Temperature check — {samples} samples at {interval_seconds}s intervals", ""]
+    if selected is not None:
+        lines.append(f"Printer slug: {selected['slug']}")
     lines.append(f"{'Time':<10} {'Hotend (C)':>12} {'Bed (C)':>10}")
     lines.append("-" * 36)
     for r in readings:
@@ -1040,11 +1108,13 @@ def temperature_check(samples: int = 5, interval_seconds: float = 2.0) -> str:
     lines.append("-" * 36)
     if hotend_vals:
         spread = max(hotend_vals) - min(hotend_vals)
-        status = "STABLE" if spread < 2 else "UNSTABLE"
+        status = ("INSUFFICIENT VALID SAMPLES" if len(hotend_vals) < 2 else
+                  "STABLE ACROSS VALID SAMPLES" if spread < 2 else "UNSTABLE")
         lines.append(f"Hotend spread: {spread:.1f}C  {status}")
     if bed_vals:
         spread = max(bed_vals) - min(bed_vals)
-        status = "STABLE" if spread < 1 else "UNSTABLE"
+        status = ("INSUFFICIENT VALID SAMPLES" if len(bed_vals) < 2 else
+                  "STABLE ACROSS VALID SAMPLES" if spread < 1 else "UNSTABLE")
         lines.append(f"Bed spread   : {spread:.1f}C  {status}")
 
     if not hotend_vals:
@@ -1067,24 +1137,7 @@ def list_serial_ports() -> str:
         or server connection details.
     """
     if CONNECTION_MODE == "server":
-        slug = PRINTER_SLUG or "(not set)"
-        lines = [
-            "Running in SERVER mode — serial ports not used.",
-            "",
-            f"  Server URL:    {SERVER_URL}",
-            f"  Printer slug:  {slug}",
-            f"  API key:       {'(set)' if SERVER_API_KEY else '(not set)'}",
-            "",
-            "Testing connection...",
-        ]
-        data = _server_get("stateList")
-        if "error" in data:
-            lines.append(f"  Connection FAILED: {data['error']}")
-        else:
-            state = data.get("state", -1)
-            state_map = {0: "idle", 1: "printing", 2: "paused", 3: "waiting"}
-            lines.append(f"  Connection OK — Printer state: {state_map.get(state, 'unknown')}")
-        return "\n".join(lines)
+        return "Running in SERVER mode; serial ports are not used.\n" + list_printers()
 
     import serial.tools.list_ports
     ports = serial.tools.list_ports.comports()
@@ -1106,20 +1159,23 @@ def list_serial_ports() -> str:
 # ── Tool: emergency_stop ───────────────────────────────────────────────────────
 
 @mcp.tool()
-def emergency_stop() -> str:
-    """
-    Send M112 emergency stop to the printer.
+def emergency_stop(printer_slug: Optional[str] = None) -> str:
+    """Send M112 to exactly one selected printer during a real safety risk.
 
-    WARNING: This immediately halts all motion and turns off heaters.
-    Use only if there is a real safety risk (fire, crash, uncontrolled movement).
-    The printer will need to be power-cycled and re-homed after an emergency stop.
-
-    Returns:
-        Confirmation that M112 was sent.
+    In server mode pass the exact printer_slug (old configured single-printer
+    builds can omit it). This tool does not stop every printer.
+    A request acknowledgment cannot prove physical shutdown: if immediate
+    hazard, use the printer's physical emergency stop or safe power cut.
     """
     if CONNECTION_MODE == "server":
-        result = _server_get("send", data={"cmd": "M112"})
-        return f"EMERGENCY STOP sent to Repetier-Server.\n{json.dumps(result)}"
+        try:
+            with _selected_write(printer_slug) as (client, row):
+                return _ack("emergency_stop", row["slug"],
+                            client.get("send", printer_slug=row["slug"], data={"cmd": "M112"}))
+        except RepetierError as exc:
+            return _failure(exc)
+    if printer_slug is not None:
+        return _serial_target_error(printer_slug)
 
     lines = _send_gcode_serial("M112", wait_lines=2)
     return "EMERGENCY STOP (M112) sent.\nPower-cycle the printer before resuming.\nResponse: " + " | ".join(lines)
@@ -1128,19 +1184,21 @@ def emergency_stop() -> str:
 # ── Tool: knowledge_base_summary ──────────────────────────────────────────────
 
 @mcp.tool()
-def knowledge_base_summary() -> str:
+def knowledge_base_summary(printer_model: Optional[str] = None) -> str:
     """
     List all known error types in the diagnostic knowledge base.
 
     Returns the error categories and their symptom keywords,
     so you know what to look for in Repetier-Host log messages.
     """
+    model = _diagnostic_model(printer_model)
     lines = [
         "Diagnostic Knowledge Base",
-        f"   Printer model: {PRINTER_MODEL}",
+        f"   Printer model: {model}",
         "",
     ]
-    all_errors = {**SIDEWINDER_X1_ERRORS, **GENERIC_ERRORS}
+    specific = SIDEWINDER_X1_ERRORS if _is_x1_model(model) else {}
+    all_errors = {**specific, **GENERIC_ERRORS}
     for error_id, data in all_errors.items():
         lines.append(f"  {error_id}")
         lines.append(f"   Symptoms: {', '.join(data['symptoms'])}")
